@@ -1,0 +1,11 @@
+# File + folder job. Copy this file and the finetune/ folder into jobs/, then: bin/ad submit finetune
+folder = "finetune"               # relative to this file; its contents become the working directory
+run = "uv run torchrun --standalone --nproc-per-node=$NUM_GPUS train.py"
+gpus = 2
+retries = 1                       # restart after a crash; train.py resumes from its checkpoint
+timeout_hours = 24
+upload_every_min = 30             # push new checkpoints this often; 0 = only at the end
+upload_ignore = ["*.tmp"]
+
+[env]
+STEPS = 2000

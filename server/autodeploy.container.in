@@ -1,0 +1,27 @@
+[Unit]
+Description=autodeploy GPU job runner
+StartLimitIntervalSec=0
+
+[Container]
+Image=localhost/autodeploy:latest
+ContainerName=autodeploy
+AddDevice=nvidia.com/gpu=all
+Volume=autodeploy-data:/data
+RunInit=true
+NoNewPrivileges=true
+DropCapability=all
+Secret=autodeploy-deploy-key,type=mount,target=/run/secrets/deploy_key,mode=0400
+Secret=autodeploy-hf-token,type=env,target=HF_TOKEN
+Secret=autodeploy-wandb-key,type=env,target=WANDB_API_KEY
+EnvironmentFile=%h/.config/autodeploy/env
+# Shared memory for DataLoader workers and NCCL. Jobs get 120s to checkpoint on stop.
+PodmanArgs=--shm-size=32g --stop-timeout=150 --pids-limit=-1
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=300
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

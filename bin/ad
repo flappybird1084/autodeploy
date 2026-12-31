@@ -1,0 +1,137 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["huggingface_hub>=1.0,<2"]
+# ///
+"""Submit jobs and follow them from your own machine.
+
+  bin/ad check                 validate every job in jobs/
+  bin/ad submit NAME [-y]      commit jobs/NAME.* and its folder, then push
+  bin/ad cancel NAME [-y]      delete the job file from the repo and push, which stops the job
+  bin/ad status                show the queue as last reported by the server
+  bin/ad logs RUN              print a run's log (RUN is a run id or a job name)
+  bin/ad pull RUN [DIR]        download a run's outputs
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "server"))
+sys.dont_write_bytecode = True
+from agent import JobError, is_job_file, parse_job  # noqa: E402
+
+
+def git(*args):
+    subprocess.run(["git", "-C", str(ROOT), *args], check=True)
+
+
+def job_files(name=None):
+    files = [p for p in sorted((ROOT / "jobs").iterdir()) if p.is_file() and is_job_file(p.name)]
+    if name:
+        files = [p for p in files if p.stem == name or p.name == name]
+        if len(files) != 1:
+            sys.exit(f"expected one job file jobs/{name}.toml, .py or .sh, found {len(files)}")
+    return files
+
+
+def validate(path):
+    job = parse_job(f"jobs/{path.name}", path.read_text())
+    if job.folder and not (ROOT / job.folder).is_dir():
+        raise JobError(f"folder '{job.folder}' does not exist")
+    return job
+
+
+def check():
+    failed = False
+    for p in job_files():
+        try:
+            job = validate(p)
+            print(f"ok    {p.name}: {job.gpus} GPU(s), {job.run}")
+        except JobError as e:
+            failed = True
+            print(f"FAIL  {p.name}: {e}")
+    sys.exit(failed)
+
+
+def confirm(question):
+    if "-y" not in sys.argv and input(f"{question} [y/N] ").lower() != "y":
+        sys.exit("stopped")
+
+
+def submit(name):
+    path = job_files(name)[0]
+    try:
+        job = validate(path)
+    except JobError as e:
+        sys.exit(f"{path.name}: {e}")
+    paths = [f"jobs/{path.name}"] + ([job.folder] if job.folder else [])
+    git("add", "--", *paths)
+    git("status", "--short", "--", *paths)
+    confirm("Commit and push these?")
+    if subprocess.run(["git", "-C", str(ROOT), "diff", "--cached", "--quiet", "--", *paths]).returncode:
+        git("commit", "-q", "-m", f"job: {path.stem}", "--", *paths)
+    git("push")
+
+
+def cancel(name):
+    path = job_files(name)[0]
+    confirm(f"Delete jobs/{path.name} and push? Its folder stays.")
+    git("rm", "-q", "--", f"jobs/{path.name}")
+    git("commit", "-q", "-m", f"cancel: {path.stem}", "--", f"jobs/{path.name}")
+    git("push")
+
+
+def results():
+    from huggingface_hub import HfApi
+    api = HfApi()
+    repo = os.environ.get("AUTODEPLOY_RESULTS_REPO") or f"{api.whoami()['name']}/autodeploy-runs"
+    return api, repo, json.loads(Path(api.hf_hub_download(repo, "state.json")).read_text())
+
+
+def resolve(state, wanted):
+    if wanted in state["runs"]:
+        return wanted
+    matches = [r for r, run in state["runs"].items() if run["name"] == wanted]
+    if not matches:
+        sys.exit(f"no run called '{wanted}'")
+    return max(matches, key=lambda r: state["runs"][r]["first_seen"])
+
+
+def status():
+    _, _, state = results()
+    age = (time.time() - state["heartbeat"]) / 60
+    stale = "  (no word for over 45 min: server may be down)" if age > 45 else ""
+    print(f"last report {age:.0f} min ago{stale}, {state['gpus']} GPU(s), {state['disk_free_gb']} GB free\n")
+    for run_id, r in sorted(state["runs"].items(), key=lambda kv: kv[1]["first_seen"]):
+        begin, extra = r.get("started"), r.get("error") or r.get("note") or ""
+        hours = f"{((r.get('ended') or time.time()) - begin) / 3600:.1f}h" if begin and r["status"] != "queued" else ""
+        print(f"{r['status']:<10}{hours:>7}  try {r['attempt']}  {run_id}  {extra}")
+
+
+def logs(wanted):
+    api, repo, state = results()
+    print(Path(api.hf_hub_download(repo, f"{resolve(state, wanted)}/log.txt")).read_text(errors="replace"))
+
+
+def pull(wanted, dest="results"):
+    api, repo, state = results()
+    run_id = resolve(state, wanted)
+    api.snapshot_download(repo, allow_patterns=[f"{run_id}/*"], local_dir=dest)
+    print(f"{dest}/{run_id}")
+
+
+if __name__ == "__main__":
+    commands = {"check": check, "submit": submit, "cancel": cancel, "status": status, "logs": logs, "pull": pull}
+    args = [a for a in sys.argv[1:] if a != "-y"]
+    if not args or args[0] not in commands:
+        sys.exit(__doc__)
+    try:
+        commands[args[0]](*args[1:])
+    except TypeError:
+        sys.exit(__doc__)
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"git failed: {' '.join(e.cmd[3:])}")

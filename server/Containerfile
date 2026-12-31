@@ -1,0 +1,14 @@
+FROM docker.io/library/python:3.12-slim-bookworm
+
+# Jobs bring their own Python packages through uv; torch wheels bundle CUDA.
+# System packages a job needs go here (then re-run install.sh on the server).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash build-essential ca-certificates curl ffmpeg git git-lfs libgl1 libglib2.0-0 openssh-client \
+ && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir "uv>=0.8" "huggingface_hub>=1.0,<2"
+
+COPY agent.py entrypoint.sh known_hosts /opt/autodeploy/
+ENV AUTODEPLOY_DATA=/data
+VOLUME /data
+CMD ["bash", "/opt/autodeploy/entrypoint.sh"]

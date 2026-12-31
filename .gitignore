@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+results/
+wandb/
+*.tar.gz
+.env
