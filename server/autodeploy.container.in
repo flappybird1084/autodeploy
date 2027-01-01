@@ -10,7 +10,6 @@ Volume=autodeploy-data:/data
 RunInit=true
 NoNewPrivileges=true
 DropCapability=all
-Secret=autodeploy-deploy-key,type=mount,target=/run/secrets/deploy_key,mode=0400
 Secret=autodeploy-hf-token,type=env,target=HF_TOKEN
 Secret=autodeploy-wandb-key,type=env,target=WANDB_API_KEY
 EnvironmentFile=%h/.config/autodeploy/env

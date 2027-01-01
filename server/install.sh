@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Sets up (or updates) the runner on the GPU server. Run as a normal user, not root.
-#   ./install.sh git@github.com:OWNER/REPO.git
-# Safe to re-run: existing keys and tokens are kept. Use --new-tokens to replace them.
+#   ./install.sh https://github.com/OWNER/REPO
+# The repo must be public: the server reads it without credentials.
+# Safe to re-run: existing tokens are kept. Use --new-tokens to replace them.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -20,10 +21,12 @@ bad() { echo "  FAIL  $*"; fail=1; }
 
 if [ -z "$repo" ] && [ -f "$conf/repo" ]; then repo=$(cat "$conf/repo"); fi
 case "$repo" in
-  git@github.com:*/*) ;;
-  *) echo "usage: ./install.sh git@github.com:OWNER/REPO.git"; exit 1 ;;
+  https://github.com/*/*) slug="${repo#https://github.com/}" ;;
+  git@github.com:*/*) slug="${repo#git@github.com:}" ;;
+  *) echo "usage: ./install.sh https://github.com/OWNER/REPO"; exit 1 ;;
 esac
-slug="${repo#git@github.com:}"; slug="${slug%.git}"
+slug="${slug%/}"; slug="${slug%.git}"
+repo="https://github.com/$slug.git"
 
 echo "Checking this machine"
 if [ "$(id -u)" -eq 0 ]; then bad "run as a normal user, not root"; else ok "not root"; fi
@@ -57,13 +60,9 @@ if grep -qw memory "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).
 else bad "memory cgroup is not delegated to this user, so the RAM limit would not apply"; fi
 
 echo "Checking the network"
-for url in https://ssh.github.com:443 https://huggingface.co https://api.wandb.ai \
+for url in https://github.com https://huggingface.co https://api.wandb.ai \
            https://pypi.org/simple/ https://files.pythonhosted.org https://registry-1.docker.io/v2/; do
-  # Any HTTP answer except a legal/geo block counts; ssh.github.com only needs to accept TCP.
-  if [ "$url" = https://ssh.github.com:443 ]; then
-    if timeout 15 bash -c '</dev/tcp/ssh.github.com/443' 2>/dev/null; then ok "$url"; else bad "$url unreachable"; fi
-    continue
-  fi
+  # Any HTTP answer except a legal/geo block counts.
   code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$url" || true)
   case "$code" in
     000) bad "$url unreachable" ;;
@@ -71,6 +70,9 @@ for url in https://ssh.github.com:443 https://huggingface.co https://api.wandb.a
     *) ok "$url" ;;
   esac
 done
+code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$repo/info/refs?service=git-upload-pack" || true)
+if [ "$code" = 200 ]; then ok "$repo is readable without a login"
+else bad "$repo is not readable without a login (HTTP $code): check the name and that it is public"; fi
 if [ "$fail" -ne 0 ]; then echo "Fix the FAIL lines, then run this again."; exit 1; fi
 
 mkdir -p "$conf" "$units"; chmod 700 "$conf"
@@ -89,20 +91,6 @@ if [ "$(wc -l <<<"$inside")" -ne "$(nvidia-smi -L | wc -l)" ]; then
 fi
 
 have() { podman secret inspect "$1" >/dev/null 2>&1; }
-if ! have autodeploy-deploy-key; then
-  if [ ! -f "$conf/deploy_key" ]; then
-    podman run --rm -v "$conf:/k:Z" localhost/autodeploy:latest \
-      ssh-keygen -q -t ed25519 -N '' -C autodeploy-server -f /k/deploy_key
-  fi
-  echo
-  echo "Add this as a deploy key, with write access OFF, at https://github.com/$slug/settings/keys"
-  echo
-  cat "$conf/deploy_key.pub"
-  echo
-  read -rp "Press Enter once it is added "
-  podman secret create autodeploy-deploy-key "$conf/deploy_key" >/dev/null
-  rm "$conf/deploy_key"
-fi
 ask() {
   if have "$1"; then
     if [ "$new_tokens" -eq 0 ]; then return; fi
@@ -117,11 +105,14 @@ ask autodeploy-wandb-key "Weights & Biases API key"
 
 if [ ! -f "$conf/env" ]; then cp env.example "$conf/env"; fi
 sed -i '/^AUTODEPLOY_REPO=/d' "$conf/env"
-echo "AUTODEPLOY_REPO=ssh://git@ssh.github.com:443/$slug.git" >> "$conf/env"
+echo "AUTODEPLOY_REPO=$repo" >> "$conf/env"
 
 grep -q "^AUTODEPLOY_RAM_GB=" "$conf/env" || echo "AUTODEPLOY_RAM_GB=$ram" >> "$conf/env"
 sed "s/@RAM@/$ram/g" autodeploy.container.in > "$units/autodeploy.container"
 systemctl --user daemon-reload
 systemctl --user restart autodeploy
+# Older versions used a deploy key.
+if have autodeploy-deploy-key; then podman secret rm autodeploy-deploy-key >/dev/null; fi
+rm -f "$conf/deploy_key" "$conf/deploy_key.pub"
 echo
 echo "Running. Watch it with: journalctl --user -u autodeploy -f"

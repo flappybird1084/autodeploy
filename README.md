@@ -1,7 +1,7 @@
 # autodeploy
 
 Push a job to this repo and a GPU server picks it up, runs it, and publishes the results. The server
-only makes outgoing HTTPS/SSH connections (GitHub, Hugging Face, W&B, PyPI), so there is no tunnel or VPN.
+only makes outgoing HTTPS connections (GitHub, Hugging Face, W&B, PyPI), so there is no tunnel or VPN.
 
 ```
 you ── git push ──> GitHub <── polls every 2 min ── server (rootless Podman container)
@@ -76,11 +76,11 @@ Needs, installed once with sudo:
 Then copy the `server/` folder over and run, as a normal user:
 
 ```bash
-./install.sh git@github.com:OWNER/REPO.git
+./install.sh https://github.com/OWNER/REPO
 ```
 
 It checks the machine and that each service is reachable from there, builds the image, checks the GPUs,
-prints a read-only deploy key to add to GitHub, asks for the two tokens, and starts the service.
+asks for the two tokens, and starts the service. The repo must be public: the server reads it without a login.
 
 | On the server | |
 |---|---|
@@ -120,8 +120,9 @@ single layers across GPUs. Three is also an awkward number for that, since atten
   protects the server from the jobs, not the jobs from the server's owner. Use tokens made only for this:
   a fine-grained Hugging Face token that can write to `autodeploy-runs` and nothing else (create that
   private repo first), and revoke both tokens when you are done.
-- Anyone who can push to this repo can run code on the server. Keep it private.
-- The GitHub key is read-only and works for this one repo.
+- Anyone who can push to this repo can run code on the server. Keep the list of collaborators short.
+- The repo is public, so job files and their folders are too. Never commit tokens or private data. Pull requests
+  do not run anything until they are merged.
 
 ## Limits
 

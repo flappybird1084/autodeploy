@@ -19,5 +19,5 @@ if [ -f "$dir/current.py" ]; then
 fi
 
 export AUTODEPLOY_SELF_UPDATE="${AUTODEPLOY_SELF_UPDATE:-1}"
-export GIT_SSH_COMMAND="ssh -i /run/secrets/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/opt/autodeploy/known_hosts"
+export GIT_TERMINAL_PROMPT=0  # fail instead of asking for a login
 exec python3 "$agent"
