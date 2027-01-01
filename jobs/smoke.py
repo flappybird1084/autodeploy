@@ -1,5 +1,5 @@
 # Single-file job: checks GPUs, W&B and checkpoint upload in about a minute.
-# autodeploy: gpus = 3
+# autodeploy: gpus = 1
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["torch>=2.7", "numpy", "wandb"]
