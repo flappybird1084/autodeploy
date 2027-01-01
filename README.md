@@ -65,21 +65,41 @@ Results are in the private Hugging Face repo `<you>/autodeploy-runs`.
 
 ## Server setup
 
-Needs, installed once with sudo:
+Needs Ubuntu 24.04 or similar with a working NVIDIA driver, 570 or newer (RTX PRO 6000 Blackwell needs the open
+kernel modules), and Podman 4.6 or newer. Have a Hugging Face token and a W&B API key ready (see
+[Security](#security)).
 
-- NVIDIA driver 570 or newer (RTX PRO 6000 Blackwell needs the open kernel modules)
-- Podman 4.6 or newer (Ubuntu 24.04 has 4.9)
-- `nvidia-container-toolkit`, then `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`.
-  Repeat this after a driver upgrade.
-- `sudo loginctl enable-linger <user>`
-
-Then copy the `server/` folder over and run, as a normal user:
+Run everything as a normal user, logged in directly or over SSH, not through `su`:
 
 ```bash
+# 1. Podman and the code
+sudo apt update && sudo apt install -y podman git curl
+git clone https://github.com/OWNER/REPO autodeploy
+cd autodeploy
+
+# 2. GPU access for containers, and linger (keeps the service running after logout)
+sudo ./setup-container-linger.sh
+
+# 3. Settings: pick a RAM limit that fits the machine, and optionally a W&B team
+mkdir -p ~/.config/autodeploy
+cp server/env.example ~/.config/autodeploy/env
+sed -i 's/^AUTODEPLOY_RAM_GB=.*/AUTODEPLOY_RAM_GB=16/' ~/.config/autodeploy/env
+echo 'WANDB_ENTITY=your-team' >> ~/.config/autodeploy/env
+
+# 4. Install, then look for "agent up" in the log
+cd server
 ./install.sh https://github.com/OWNER/REPO
+journalctl --user -u autodeploy -f
 ```
 
-It checks the machine and that each service is reachable from there, builds the image, checks the GPUs,
+`setup-container-linger.sh` installs only NVIDIA's container tools and stops if apt would change anything else,
+such as the driver. Run it again after a driver change. Do not use a plain `nvidia-ctk cdi generate`: Podman 4.9
+may not be able to read the GPU list it writes ("unresolvable CDI devices").
+
+Without `WANDB_ENTITY`, runs go to your default W&B team. If the key has no access to that team, `wandb.init()`
+fails and so does the job.
+
+`install.sh` checks the machine and that each service is reachable from there, builds the image, checks the GPUs,
 asks for the two tokens, and starts the service. The repo must be public: the server reads it without a login.
 
 | On the server | |
@@ -106,7 +126,20 @@ offload weights to the CPU.
 
 ### Adding a GPU
 
-Run `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, then `install.sh` again.
+Run `sudo ./setup-container-linger.sh`, then `install.sh` again.
+
+### Moving to another server
+
+Run only one server per repo. Two would both run every job and overwrite each other's status on Hugging Face.
+Turn off the old one before installing the new one:
+
+```bash
+systemctl --user stop autodeploy
+rm ~/.config/containers/systemd/autodeploy.container
+systemctl --user daemon-reload
+```
+
+A new server has no history, so it runs everything in `jobs/` again. `bin/ad cancel NAME` what you do not want rerun.
 
 ### Multi-GPU over PCIe
 

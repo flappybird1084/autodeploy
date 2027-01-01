@@ -45,7 +45,7 @@ if command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev/null 2>&1; then
   done < <(nvidia-smi --query-gpu=index,name,pcie.link.width.current --format=csv,noheader)
 else bad "nvidia-smi does not work (driver missing?)"; fi
 if command -v nvidia-ctk >/dev/null && grep -q 'nvidia.com/gpu=all' <<<"$(nvidia-ctk cdi list 2>/dev/null)"; then ok "NVIDIA CDI devices"
-else bad "no CDI devices: install nvidia-container-toolkit, then: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"; fi
+else bad "no CDI devices: run sudo ./setup-container-linger.sh from the repo root"; fi
 if systemctl --user show-environment >/dev/null 2>&1; then ok "systemd user session"
 else bad "no systemd user session: log in directly (ssh or console), not through su/sudo"; fi
 if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] || loginctl enable-linger 2>/dev/null; then ok "keeps running after logout"
@@ -86,7 +86,7 @@ inside=$(podman run --rm --device nvidia.com/gpu=all localhost/autodeploy:latest
 echo "$inside"
 if [ "$(wc -l <<<"$inside")" -ne "$(nvidia-smi -L | wc -l)" ]; then
   echo "The container does not see every GPU. Refresh the device list, then run this again:"
-  echo "  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
+  echo "  sudo ./setup-container-linger.sh    (from the repo root)"
   exit 1
 fi
 
