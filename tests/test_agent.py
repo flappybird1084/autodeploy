@@ -197,6 +197,32 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.wait("b", "done")[1]["gpus"], [0, 1])
         self.assertEqual(self.run_of("c")[1]["status"], "queued")
 
+    def test_three_gpus_share_the_ram_budget(self):
+        opt = "# autodeploy: ram_gb = 60\n"
+        self.push({"jobs/a.sh": opt + "sleep 3", "jobs/b.sh": opt + "sleep 3", "jobs/c.sh": opt + "echo $RAM_GB",
+                   "jobs/d.sh": "# autodeploy: ram_gb = 121\ntrue"})
+        self.start_agent(AUTODEPLOY_GPUS="3")
+        self.wait("a", "running")
+        self.wait("b", "running")
+        time.sleep(0.5)
+        self.assertEqual(self.run_of("c")[1]["status"], "queued")  # a GPU is free, RAM is not
+        self.wait("c", "done")
+        self.assertEqual(self.run_of("d")[1]["status"], "queued")
+
+    def test_default_ram_lets_three_jobs_run_together(self):
+        self.push({f"jobs/{n}.sh": f"# {n}\nsleep 3" for n in "abc"})
+        self.start_agent(AUTODEPLOY_GPUS="3")
+        for n in "abc":
+            self.assertEqual(self.wait(n, "running")[1]["ram_gb"], 32)
+
+    def test_job_over_its_ram_limit_is_stopped(self):
+        code = "import time; x = bytearray(400_000_000); time.sleep(60)"
+        self.push({"jobs/fat.sh": f"# autodeploy: ram_gb = 0.2\n# autodeploy: retries = 3\npython3 -c '{code}'"})
+        self.start_agent(AUTODEPLOY_RAM_CHECK_SECONDS="0.2")
+        run = self.wait("fat", "failed")[1]
+        self.assertIn("limit is 0.2", run["error"])
+        self.assertEqual(run["attempt"], 1)
+
     def test_self_update_adopts_good_and_rejects_bad(self):
         self.start_agent(AUTODEPLOY_SELF_UPDATE="1")
         self.push({"server/agent.py": "syntax error("})

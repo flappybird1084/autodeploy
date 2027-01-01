@@ -24,6 +24,7 @@ Every `.toml`, `.py` or `.sh` file directly in `jobs/` is a job. Names starting 
 | `run` | required in `.toml` | shell command |
 | `folder` | none | folder to run in, relative to the job file |
 | `gpus` | 1 | GPUs to reserve; two 1-GPU jobs run side by side |
+| `ram_gb` | 32 per GPU | RAM to reserve for the whole job; going over it stops the job |
 | `priority` | 0 | higher goes first |
 | `retries` | 0 | restarts after a non-zero exit |
 | `timeout_hours` | 0 (none) | stop after this long |
@@ -44,7 +45,7 @@ What a job gets:
   not uploaded.
 - `HF_TOKEN`, `WANDB_API_KEY`, and W&B run settings: `wandb.init()` just works, and a resumed job continues
   the same W&B run. In multi-GPU jobs call it on rank 0 only.
-- `NUM_GPUS`, `CUDA_VISIBLE_DEVICES`, `AUTODEPLOY_RUN_ID`, `AUTODEPLOY_ATTEMPT`.
+- `NUM_GPUS`, `RAM_GB`, `CUDA_VISIBLE_DEVICES`, `AUTODEPLOY_RUN_ID`, `AUTODEPLOY_ATTEMPT`.
 - `SIGTERM` 120 seconds before being killed, so it can save a checkpoint.
 
 ## Commands
@@ -91,6 +92,27 @@ prints a read-only deploy key to add to GitHub, asks for the two tokens, and sta
 
 After setup, pushed changes to `server/agent.py` are picked up when no job is running. A version that keeps
 crashing is dropped in favour of the built-in one. Other files in `server/` need `install.sh` again.
+
+### RAM
+
+Everything autodeploy runs shares one hard limit, `AUTODEPLOY_RAM_GB` (default 128), with no swap. To change
+it, edit `~/.config/autodeploy/env` and re-run `install.sh`. 8 GB is kept for the agent and uploads; jobs
+reserve from the rest and wait in the queue when it is used up. With 3 GPUs the default is 32 GB per GPU.
+At a limit of 64 it is 16 GB per GPU.
+
+`bin/ad status` shows peak and reserved RAM for each run, so you can set `ram_gb` from a real number. The peak
+does not include memory pinned by CUDA, which the hard limit may not count either: keep an eye on it if you
+offload weights to the CPU.
+
+### Adding a GPU
+
+Run `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, then `install.sh` again.
+
+### Multi-GPU over PCIe
+
+There is no NVLink, so GPUs exchange data over PCIe 4.0 x16 (31.5 GB/s each way at best). Data parallel training
+works well if you sync less often: accumulate gradients as `examples/finetune/train.py` does. Avoid splitting
+single layers across GPUs. Three is also an awkward number for that, since attention heads rarely divide by 3.
 
 ## Security
 

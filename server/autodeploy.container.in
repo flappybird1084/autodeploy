@@ -14,11 +14,15 @@ Secret=autodeploy-deploy-key,type=mount,target=/run/secrets/deploy_key,mode=0400
 Secret=autodeploy-hf-token,type=env,target=HF_TOKEN
 Secret=autodeploy-wandb-key,type=env,target=WANDB_API_KEY
 EnvironmentFile=%h/.config/autodeploy/env
+# Hard RAM limit with no swap, set by install.sh from AUTODEPLOY_RAM_GB. /dev/shm counts towards it.
+PodmanArgs=--memory=@RAM@g --memory-swap=@RAM@g
 # Shared memory for DataLoader workers and NCCL. Jobs get 120s to checkpoint on stop.
 PodmanArgs=--shm-size=32g --stop-timeout=150 --pids-limit=-1
 
 [Service]
 Restart=always
+# An out-of-memory kill ends one job, not the whole service.
+OOMPolicy=continue
 RestartSec=10
 TimeoutStartSec=300
 TimeoutStopSec=180

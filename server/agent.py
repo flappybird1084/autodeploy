@@ -32,12 +32,21 @@ TICK_SECONDS = float(os.environ.get("AUTODEPLOY_TICK_SECONDS", "2"))
 RESULTS_REPO = os.environ.get("AUTODEPLOY_RESULTS_REPO", "")
 UPLOADS = os.environ.get("AUTODEPLOY_UPLOADS", "1") != "0"
 
+RAM_CAP_GB = float(os.environ.get("AUTODEPLOY_RAM_GB", "128"))  # the container's hard limit
+RAM_RESERVE_GB = min(8, RAM_CAP_GB / 8)  # for the agent and uploads
+RAM_CHECK_SECONDS = float(os.environ.get("AUTODEPLOY_RAM_CHECK_SECONDS", "10"))
+RAM_GRACE_SECONDS = 30  # shorter than usual: a job over its limit may still be growing
+
 HEARTBEAT_SECONDS = 1800
 MAX_CRASHES = 3
 LOG_TAIL_BYTES = 1_000_000
 AGENT_PATH = "server/agent.py"
 FINISHED = {"done", "failed", "cancelled", "invalid"}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+
+
+# Jobs volunteer for the kernel's OOM killer, so running out of RAM never takes the agent down.
+OOM_FIRST = 'echo 500 > /proc/self/oom_score_adj; exec bash -c "$0"'
 
 
 def log(msg):
@@ -56,6 +65,7 @@ class Job:
     run: str
     folder: str | None = None  # repo-relative
     gpus: int = 1
+    ram_gb: float = 0  # 0 = default share, see Agent.ram_for
     priority: int = 0
     retries: int = 0
     timeout_hours: float = 0
@@ -65,7 +75,7 @@ class Job:
 
 
 FIELD_TYPES = {
-    "run": str, "folder": str, "gpus": int, "priority": int, "retries": int,
+    "run": str, "folder": str, "gpus": int, "ram_gb": (int, float), "priority": int, "retries": int,
     "timeout_hours": (int, float), "upload_every_min": (int, float),
     "upload_ignore": list, "env": dict,
 }
@@ -263,6 +273,8 @@ class Active:
     gpus: list
     started: float
     last_upload: float
+    ram_gb: float
+    last_ram_check: float = 0
     stop_reason: str | None = None
     kill_at: float = 0
 
@@ -288,6 +300,19 @@ def pids_of(run_id):
             except OSError:
                 pass
     return pids
+
+
+def ram_used_gb(run_id):
+    """Private plus shared memory of a run. Pss splits shared pages, so DataLoader workers
+    are not counted twice; file cache is left out because the kernel can reclaim it."""
+    kb = 0
+    for pid in pids_of(run_id):
+        try:
+            text = Path(f"/proc/{pid}/smaps_rollup").read_text()
+        except OSError:
+            continue
+        kb += sum(int(n) for n in re.findall(r"^Pss_(?:Anon|Shmem):\s+(\d+)", text, re.M))
+    return kb / 2**20  # GiB, like Podman and the kernel
 
 
 def kill_leftovers(run_id):
@@ -381,8 +406,13 @@ class Agent:
 
     # running
 
+    def ram_for(self, job):
+        """Reserved RAM: ram_gb, or by default an equal share per GPU with one share left over."""
+        return job.ram_gb or round(RAM_CAP_GB / (self.total_gpus + 1) * job.gpus, 1) or min(8, RAM_CAP_GB / 8)
+
     def schedule(self):
         used = {g for a in self.active.values() for g in a.gpus}
+        free_ram = RAM_CAP_GB - RAM_RESERVE_GB - sum(a.ram_gb for a in self.active.values())
         queued = [r for r, run in self.runs.items() if run["status"] == "queued" and r in self.jobs]
         queued.sort(key=lambda r: (-self.jobs[r][2].priority, self.runs[r]["first_seen"], r))
         for run_id in queued:
@@ -390,13 +420,18 @@ class Agent:
             if job.gpus > self.total_gpus:
                 self.runs[run_id]["note"] = f"needs {job.gpus} GPUs, server has {self.total_gpus}"
                 continue
+            ram = self.ram_for(job)
+            if ram > RAM_CAP_GB - RAM_RESERVE_GB:
+                self.runs[run_id]["note"] = f"needs {ram:g} GB RAM, jobs can use {RAM_CAP_GB - RAM_RESERVE_GB:g}"
+                continue
             free = [g for g in range(self.total_gpus) if g not in used]
-            if job.gpus > len(free):
+            if job.gpus > len(free) or ram > free_ram:
                 break  # strict order, so a 2-GPU job is not starved by 1-GPU jobs
             if run_id in self.uploading:
                 continue
             gpus = free[:job.gpus]
             used.update(gpus)
+            free_ram -= ram
             try:
                 self.start(run_id, job, gpus)
             except Exception as e:
@@ -421,26 +456,27 @@ class Agent:
             "AUTODEPLOY_RUN_ID": run_id, "AUTODEPLOY_ATTEMPT": str(run["attempt"]),
             "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
             "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpus)), "NUM_GPUS": str(len(gpus)),
+            "RAM_GB": f"{self.ram_for(job):g}",
         }
         with open(d / "log.txt", "ab") as logf:
             logf.write(f"\n=== attempt {run['attempt']} on GPUs {gpus}: {job.run}\n".encode())
             logf.flush()
-            proc = subprocess.Popen(["bash", "-c", job.run], cwd=d / "code", env=env, stdout=logf,
+            proc = subprocess.Popen(["bash", "-c", OOM_FIRST, job.run], cwd=d / "code", env=env, stdout=logf,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                     start_new_session=True)
         now = time.monotonic()
-        self.active[run_id] = Active(proc, job, gpus, now, now)
+        self.active[run_id] = Active(proc, job, gpus, now, now, self.ram_for(job))
         run.pop("note", None)
-        run.update(status="running", started=time.time(), gpus=gpus, ignore=job.upload_ignore)
+        run.update(status="running", started=time.time(), gpus=gpus, ram_gb=self.ram_for(job), ignore=job.upload_ignore)
         self.save()
         log(f"{run_id}: started attempt {run['attempt']} on GPUs {gpus}")
 
-    def stop(self, run_id, reason):
+    def stop(self, run_id, reason, grace=GRACE_SECONDS):
         a = self.active[run_id]
         if a.stop_reason:
             return
-        log(f"{run_id}: stopping ({reason}), {GRACE_SECONDS:.0f}s to save a checkpoint")
-        a.stop_reason, a.kill_at = reason, time.monotonic() + GRACE_SECONDS
+        log(f"{run_id}: stopping ({reason}), {grace:.0f}s to save a checkpoint")
+        a.stop_reason, a.kill_at = reason, time.monotonic() + grace
         try:
             os.killpg(a.proc.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -455,6 +491,13 @@ class Agent:
                     kill_leftovers(run_id)
                 elif a.job.timeout_hours and now - a.started > a.job.timeout_hours * 3600:
                     self.stop(run_id, "timeout")
+                elif now - a.last_ram_check >= RAM_CHECK_SECONDS:
+                    a.last_ram_check = now
+                    used, run = ram_used_gb(run_id), self.runs[run_id]
+                    run["peak_ram_gb"] = round(max(used, run.get("peak_ram_gb", 0)), 1)
+                    if used > a.ram_gb and not a.stop_reason:
+                        run["error"] = f"used {used:.1f} GB RAM, limit is {a.ram_gb:g}; raise ram_gb"
+                        self.stop(run_id, "ram", RAM_GRACE_SECONDS)
                 continue
             kill_leftovers(run_id)
             del self.active[run_id]
@@ -467,6 +510,8 @@ class Agent:
                 self.finish(run_id, "cancelled", exit_code=code)
             elif a.stop_reason == "timeout":
                 self.finish(run_id, "failed", exit_code=code, error="hit timeout_hours")
+            elif a.stop_reason == "ram":
+                self.finish(run_id, "failed", exit_code=code)  # a retry would do the same
             elif code == 0:
                 self.finish(run_id, "done", exit_code=0)
             else:
@@ -520,7 +565,7 @@ class Agent:
             return
         self.pushed, self.last_push = statuses, now
         files = {"state.json": json.dumps({
-            "runs": self.runs, "heartbeat": time.time(), "gpus": self.total_gpus,
+            "runs": self.runs, "heartbeat": time.time(), "gpus": self.total_gpus, "ram_gb": RAM_CAP_GB,
             "disk_free_gb": round(shutil.disk_usage(DATA).free / 1e9),
         }, indent=1).encode()}
         for run_id in self.active:
@@ -571,7 +616,7 @@ class Agent:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: setattr(self, "stopping", True))
         self.load()
-        log(f"agent up: {self.total_gpus} GPU(s), polling every {POLL_SECONDS:.0f}s")
+        log(f"agent up: {self.total_gpus} GPU(s), {RAM_CAP_GB:g} GB RAM cap, polling every {POLL_SECONDS:.0f}s")
         while not self.stopping:
             polled = time.monotonic() - self.last_poll >= POLL_SECONDS
             if polled:

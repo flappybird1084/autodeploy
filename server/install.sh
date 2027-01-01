@@ -36,6 +36,10 @@ if grep -q "^$(id -un):" /etc/subuid && grep -q "^$(id -un):" /etc/subgid; then 
 else bad "no subuid/subgid: sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $(id -un)"; fi
 if command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev/null 2>&1; then
   ok "driver $(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1), $(nvidia-smi -L | wc -l) GPU(s)"
+  while IFS=, read -r idx name width; do
+    if [ "${width// /}" = 16 ]; then ok "GPU $idx:$name, PCIe x16"
+    else echo "  warn  GPU $idx:$name has PCIe x${width// /}, not x16: check the slot"; fi
+  done < <(nvidia-smi --query-gpu=index,name,pcie.link.width.current --format=csv,noheader)
 else bad "nvidia-smi does not work (driver missing?)"; fi
 if command -v nvidia-ctk >/dev/null && grep -q 'nvidia.com/gpu=all' <<<"$(nvidia-ctk cdi list 2>/dev/null)"; then ok "NVIDIA CDI devices"
 else bad "no CDI devices: install nvidia-container-toolkit, then: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"; fi
@@ -43,6 +47,14 @@ if systemctl --user show-environment >/dev/null 2>&1; then ok "systemd user sess
 else bad "no systemd user session: log in directly (ssh or console), not through su/sudo"; fi
 if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] || loginctl enable-linger 2>/dev/null; then ok "keeps running after logout"
 else bad "cannot enable linger: sudo loginctl enable-linger $(id -un)"; fi
+
+ram=$(sed -n 's/^AUTODEPLOY_RAM_GB=//p' "$conf/env" 2>/dev/null || true); ram="${ram:-128}"
+[[ "$ram" =~ ^[1-9][0-9]*$ ]] || { bad "AUTODEPLOY_RAM_GB must be a whole number"; ram=128; }
+avail=$(awk '/^MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+if [ "$avail" -ge "$ram" ]; then ok "RAM limit $ram GB, $avail GB available"
+else echo "  warn  RAM limit is $ram GB but only $avail GB is available now: lower AUTODEPLOY_RAM_GB (64 or more)"; fi
+if grep -qw memory "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers" 2>/dev/null; then ok "RAM limits work for this user"
+else bad "memory cgroup is not delegated to this user, so the RAM limit would not apply"; fi
 
 echo "Checking the network"
 for url in https://ssh.github.com:443 https://huggingface.co https://api.wandb.ai \
@@ -68,7 +80,13 @@ echo "Building the image"
 podman build -t localhost/autodeploy:latest -f Containerfile .
 
 echo "Checking GPU access inside a container"
-podman run --rm --device nvidia.com/gpu=all localhost/autodeploy:latest nvidia-smi -L
+inside=$(podman run --rm --device nvidia.com/gpu=all localhost/autodeploy:latest nvidia-smi -L)
+echo "$inside"
+if [ "$(wc -l <<<"$inside")" -ne "$(nvidia-smi -L | wc -l)" ]; then
+  echo "The container does not see every GPU. Refresh the device list, then run this again:"
+  echo "  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
+  exit 1
+fi
 
 have() { podman secret inspect "$1" >/dev/null 2>&1; }
 if ! have autodeploy-deploy-key; then
@@ -101,7 +119,8 @@ if [ ! -f "$conf/env" ]; then cp env.example "$conf/env"; fi
 sed -i '/^AUTODEPLOY_REPO=/d' "$conf/env"
 echo "AUTODEPLOY_REPO=ssh://git@ssh.github.com:443/$slug.git" >> "$conf/env"
 
-cp autodeploy.container.in "$units/autodeploy.container"
+grep -q "^AUTODEPLOY_RAM_GB=" "$conf/env" || echo "AUTODEPLOY_RAM_GB=$ram" >> "$conf/env"
+sed "s/@RAM@/$ram/g" autodeploy.container.in > "$units/autodeploy.container"
 systemctl --user daemon-reload
 systemctl --user restart autodeploy
 echo

@@ -50,7 +50,7 @@ def check():
     for p in job_files():
         try:
             job = validate(p)
-            print(f"ok    {p.name}: {job.gpus} GPU(s), {job.run}")
+            print(f"ok    {p.name}: {job.gpus} GPU(s), {f'{job.ram_gb:g} GB' if job.ram_gb else 'default'} RAM, {job.run}")
         except JobError as e:
             failed = True
             print(f"FAIL  {p.name}: {e}")
@@ -109,7 +109,8 @@ def status():
     for run_id, r in sorted(state["runs"].items(), key=lambda kv: kv[1]["first_seen"]):
         begin, extra = r.get("started"), r.get("error") or r.get("note") or ""
         hours = f"{((r.get('ended') or time.time()) - begin) / 3600:.1f}h" if begin and r["status"] != "queued" else ""
-        print(f"{r['status']:<10}{hours:>7}  try {r['attempt']}  {run_id}  {extra}")
+        ram = f"{r['peak_ram_gb']:g}/{r['ram_gb']:g} GB" if "peak_ram_gb" in r else ""
+        print(f"{r['status']:<10}{hours:>7}  try {r['attempt']}  {ram:<12}{run_id}  {extra}")
 
 
 def logs(wanted):

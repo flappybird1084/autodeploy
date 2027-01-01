@@ -1,4 +1,5 @@
 """Minimal DDP loop showing what a good job does: resume, checkpoint, and stop cleanly."""
+import contextlib
 import os
 import signal
 from pathlib import Path
@@ -9,6 +10,7 @@ import wandb
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 STEPS, SAVE_EVERY = int(os.environ.get("STEPS", "2000")), 500
+ACCUM = int(os.environ.get("ACCUM", "4"))
 ckpt = Path(os.environ["OUTPUT_DIR"]) / "last.pt"
 
 stop = False
@@ -25,13 +27,15 @@ dist.init_process_group("nccl")
 rank, local = dist.get_rank(), int(os.environ["LOCAL_RANK"])
 torch.cuda.set_device(local)
 net = torch.nn.Sequential(torch.nn.Linear(64, 512), torch.nn.GELU(), torch.nn.Linear(512, 64)).cuda()
-model, start = DDP(net, device_ids=[local]), 0
+model, start = DDP(net, device_ids=[local], gradient_as_bucket_view=True), 0
 opt = torch.optim.AdamW(model.parameters(), 1e-3)
 if ckpt.exists():
-    state = torch.load(ckpt, map_location="cuda")
+    # mmap: ranks share one copy in the page cache instead of each loading the file into RAM
+    state = torch.load(ckpt, map_location="cuda", mmap=True)
     net.load_state_dict(state["model"])
     opt.load_state_dict(state["opt"])
     start = state["step"]
+    del state
     print(f"rank {rank}: resuming at step {start}")
 
 run = wandb.init() if rank == 0 else None  # only rank 0: the run id is shared
@@ -45,10 +49,13 @@ def save(step):
 
 
 for step in range(start + 1, STEPS + 1):
-    x = torch.randn(256, 64, device="cuda")
-    loss = (model(x) - x.flip(-1)).pow(2).mean()
     opt.zero_grad()
-    loss.backward()
+    for micro in range(ACCUM):
+        x = torch.randn(256, 64, device="cuda")
+        last = micro == ACCUM - 1
+        with contextlib.nullcontext() if last else model.no_sync():  # one all-reduce per step
+            loss = (model(x) - x.flip(-1)).pow(2).mean()
+            (loss / ACCUM).backward()
     opt.step()
     if rank == 0 and step % 20 == 0:
         run.log({"loss": loss.item()}, step=step)

@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autodeploy internals</title>
+<meta name="claude:search" content="A technical architecture reference for autodeploy, a pull-based GPU job runner. Diagrams show the network and process topology, how a run id is hashed, the job state machine and the shutdown timeline, followed by tables of timers, container settings and failure handling. Pick a step to light up its path. Steel grey, black and red.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600&family=Inter:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#d5dbe0,#16191c);--ink:light-dark(#0c0d0e,#f2f4f5);--box:light-dark(#fff,#24292e);--zone:light-dark(#c3cbd2,#1d2125);--red:light-dark(#cf1b11,#ff5a4d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+main{max-width:1240px;margin:auto;padding:clamp(24px,4vw,52px) max(4vw,16px)}
+h1,h2{font-family:"Inter Tight",Inter,sans-serif;font-weight:600;line-height:1.05;margin:0 0 14px;text-wrap:balance}
+h1{font-size:clamp(32px,5vw,50px);max-width:20ch}h2{font-size:28px;margin-top:64px}
+p{max-width:66ch;margin:0 0 20px}
+.top{display:grid;gap:28px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:1000px){.top{grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);align-items:start}}
+figure{margin:0}.scroll{overflow-x:auto}svg{display:block;width:100%;height:auto;min-width:620px}
+figcaption{margin-top:12px;max-width:66ch}
+ol{list-style:none;margin:0;padding:0;border-top:2px solid}
+li{border-bottom:1px solid}
+button{all:unset;box-sizing:border-box;display:block;width:100%;padding:13px 12px;cursor:pointer;min-height:44px}
+button b{display:block;font-size:17px}
+button:focus-visible{outline:3px solid var(--red);outline-offset:-3px}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+svg text{fill:currentColor;font:13px Inter,sans-serif}svg .t{font-weight:600;font-size:16px}
+.b{fill:var(--box);stroke:currentColor;stroke-width:1.5}.z{fill:var(--zone);stroke:currentColor;stroke-width:1.5}
+.h path{fill:none;stroke:currentColor;stroke-width:2}
+.h.on{color:var(--red)}.h.on path{stroke-width:4}.h.on text{font-weight:600}
+table{width:100%;border-collapse:collapse}th,td{text-align:start;vertical-align:top;padding:12px 16px 12px 0;border-bottom:1px solid}thead th{border-bottom-width:2px}
+code{overflow-wrap:anywhere}
+@media(max-width:600px){thead{display:none}tr{display:block;padding:12px 0;border-bottom:1px solid}th,td{display:block;border:0;padding:0}}
+.m{font-family:ui-monospace,Menlo,Consolas,monospace!important}code,pre{font:14px/1.6 ui-monospace,Menlo,Consolas,monospace}
+pre{background:var(--box);padding:16px;margin:0 0 20px;overflow-x:auto}
+.top~figure{max-width:900px}svg text.r{fill:var(--red)}
+</style></head><body><main>
+<h1>Autodeploy internals</h1>
+<p>A Git branch is the desired state, and an agent on the GPU server reconciles against it by polling. Pick a step to trace its path.</p>
+<div class="top"><figure><div class="scroll" tabindex="0" role="group" aria-label="System topology: your machine, three hosted services, and the agent, job, volume and GPUs on the server"><svg viewBox="0 0 760 852" role="img" aria-label="System topology: your machine, three hosted services, and the agent, job, volume and GPUs on the server"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:context-stroke;stroke:none"/></marker></defs>
+<rect class="b" x="20" y="16" width="720" height="72"/><text class="t" x="36" y="42">Your machine</text><text x="36" y="63">bin/ad submit: git commit, git push.  status, logs, pull: huggingface_hub downloads</text>
+<rect class="b" x="20" y="190" width="220" height="94"/><text class="t" x="36" y="216">GitHub</text><text x="36" y="237">private repo, branch main</text><text x="36" y="255">jobs/*.toml, *.py, *.sh</text>
+<rect class="b" x="270" y="190" width="220" height="94"/><text class="t" x="286" y="216">Hugging Face</text><text x="286" y="237">&lt;you>/autodeploy-runs</text><text x="286" y="255">state.json, &lt;run_id>/…</text>
+<rect class="b" x="520" y="190" width="220" height="94"/><text class="t" x="536" y="216">Weights &amp; Biases</text><text x="536" y="237">project autodeploy</text><text x="536" y="255">WANDB_RUN_ID = &lt;run_id></text>
+<path d="M20 420H740" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="7 6"/><text x="392" y="440" text-anchor="start">No listening ports, outbound only</text><rect class="z" x="20" y="452" width="720" height="384"/><text class="t" x="540" y="788">GPU server</text><text x="540" y="808" text-anchor="start">rootless Podman container,</text><text x="540" y="825" text-anchor="start">128 GB RAM cap, no swap</text><rect class="b" x="40" y="494" width="390" height="94"/><text class="t" x="56" y="520">agent.py</text><text x="56" y="541">one loop, 2 s tick: poll, supervise, schedule, sync</text><text x="56" y="559">Hub writes go through a 1-thread executor</text>
+<rect class="b" x="540" y="494" width="180" height="94"/><text class="t" x="556" y="520">Job process</text><text x="556" y="541">bash -c "$run"</text><text x="556" y="559">start_new_session</text>
+<rect class="b" x="40" y="696" width="390" height="122"/><text class="t" x="56" y="722">/data, a named volume</text><text x="56" y="743">repo.git: bare, one ref, refs/heads/live</text><text x="56" y="761">state.json: queue, replaced atomically</text><text x="56" y="779">runs/&lt;run_id>/: code, out, log.txt, uploaded.json</text><text x="56" y="797">uv, uv-python, hf: caches shared by all jobs</text>
+<rect class="b" x="540" y="696" width="54" height="60"/><text class="t" x="567" y="731" text-anchor="middle" style="font-size:14px">GPU 0</text><rect class="b" x="603" y="696" width="54" height="60"/><text class="t" x="630" y="731" text-anchor="middle" style="font-size:14px">GPU 1</text><rect class="b" x="666" y="696" width="54" height="60"/><text class="t" x="693" y="731" text-anchor="middle" style="font-size:14px">GPU 2</text><g class="h" data-s="1"><path d="M130 88V187" marker-end="url(#a)"/><text x="142" y="143" text-anchor="start">git push</text></g>
+<g class="h" data-s="2"><path d="M50 494V287" marker-end="url(#a)"/><text x="58" y="312" text-anchor="start">git fetch</text><text x="58" y="329" text-anchor="start">--depth 1</text><text x="58" y="346" text-anchor="start">every 120 s</text><text x="58" y="363" text-anchor="start">SSH on :443</text><path d="M165 284V491" marker-end="url(#a)"/><text x="173" y="347" text-anchor="start">job blobs,</text><text x="173" y="364" text-anchor="start">folder trees</text></g>
+<g class="h" data-s="3"><path d="M430 530H537" marker-end="url(#a)"/><text x="484" y="520" text-anchor="middle">Popen, killpg</text><path d="M693 588V693" marker-end="url(#a)"/><text x="683" y="680" text-anchor="end">CUDA_VISIBLE_DEVICES</text></g>
+<g class="h" data-s="4"><path d="M560 588V636H380V693" marker-end="url(#a)"/><text x="470" y="628" text-anchor="middle">$OUTPUT_DIR</text><path d="M80 696V591" marker-end="url(#a)"/><text x="90" y="625" text-anchor="start">size or mtime_ns changed,</text><text x="90" y="642" text-anchor="start">file untouched for 60 s</text><path d="M380 494V287" marker-end="url(#a)"/><text x="390" y="312" text-anchor="start">create_commit()</text><text x="390" y="329" text-anchor="start">every 300 s and on</text><text x="390" y="346" text-anchor="start">each state change</text><path d="M630 494V287" marker-end="url(#a)"/><text x="640" y="330" text-anchor="start">wandb.log(),</text><text x="640" y="347" text-anchor="start">HTTPS</text></g>
+<g class="h" data-s="5"><path d="M380 190V91" marker-end="url(#a)"/><text x="392" y="143" text-anchor="start">hf_hub_download()</text><path d="M630 190V91" marker-end="url(#a)"/><text x="642" y="143" text-anchor="start">browser</text></g>
+</svg></div></figure>
+<ol id="steps"><li><button id="s1" data-s="1"><b>1. Push</b><code>bin/ad submit</code> runs the same parser as the server, commits the job file and its folder, and pushes.</button></li><li><button id="s2" data-s="2"><b>2. Poll</b>Fetches <code>+refs/heads/main:refs/heads/live</code> with a read-only deploy key and pinned host keys. A failed fetch leaves the current job set alone.</button></li><li><button id="s3" data-s="3"><b>3. Run</b>Unpacks the folder with <code>git archive live:&lt;folder&gt; | tar -x</code>, then starts the command. stdout and stderr append to <code>log.txt</code>.</button></li><li><button id="s4" data-s="4"><b>4. Publish</b>Outputs go up every <code>upload_every_min</code> (default 30). The last upload waits for exit and ignores the 60 s rule. The job talks to W&amp;B directly.</button></li><li><button id="s5" data-s="5"><b>5. Read</b><code>bin/ad status</code> reads <code>state.json</code>. A running job’s log is its last 1 MB; the full log arrives with the final upload.</button></li></ol></div>
+
+<h2>A run is identified by its content</h2>
+<figure><div class="scroll" tabindex="0" role="group" aria-label="How a run id is derived from Git object hashes"><svg viewBox="0 0 760 256" role="img" aria-label="How a run id is derived from Git object hashes"><defs><marker id="i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:context-stroke;stroke:none"/></marker></defs>
+<rect class="b" x="20" y="16" width="230" height="64"/><text class="t" x="36" y="42">Job file blob SHA</text><text x="36" y="63">git ls-tree live jobs/</text>
+<rect class="b" x="20" y="96" width="230" height="64"/><text class="t" x="36" y="122">File name</text><text x="36" y="143">such as finetune.toml</text>
+<rect class="b" x="20" y="176" width="230" height="64"/><text class="t" x="36" y="202">Folder tree SHA</text><text x="36" y="223">git rev-parse live:jobs/finetune</text>
+<rect class="b" x="330" y="96" width="170" height="64"/><text class="t" x="346" y="122">SHA-256</text><text x="346" y="143">of the three joined</text>
+<rect class="b" x="580" y="96" width="160" height="64"/><text class="t" x="596" y="122">run_id</text><text x="596" y="143">finetune-3fa91c07</text>
+<g class="h"><path d="M250 48H415V93" marker-end="url(#i)"/><path d="M250 128H327" marker-end="url(#i)"/><path d="M250 208H415V163" marker-end="url(#i)"/><path d="M500 128H577" marker-end="url(#i)"/><text x="538" y="118" text-anchor="middle">first 8 hex</text></g></svg></div><figcaption>Example id. Single-file jobs have no folder tree in the hash. The same content always gives the same id, so a finished version never reruns, and any edit gives a new id with an empty <code>out/</code>.</figcaption></figure>
+
+
+<h2>State machine</h2>
+<figure><div class="scroll" tabindex="0" role="group" aria-label="Job states and the conditions that move between them"><svg viewBox="0 0 760 300" role="img" aria-label="Job states and the conditions that move between them"><defs><marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:context-stroke;stroke:none"/></marker></defs>
+<rect class="b" x="20" y="118" width="140" height="64"/><text class="t" x="36" y="144">queued</text><text x="36" y="165">waiting for GPUs</text>
+<rect class="b" x="300" y="118" width="150" height="64"/><text class="t" x="316" y="144">running</text><text x="316" y="165">attempt += 1</text>
+<rect class="b" x="600" y="14" width="140" height="64"/><text class="t" x="616" y="40">done</text><text x="616" y="61">exit_code 0</text>
+<rect class="b" x="600" y="118" width="140" height="64"/><text class="t" x="616" y="144">failed</text><text x="616" y="165">exit_code or error</text>
+<rect class="b" x="600" y="222" width="140" height="64"/><text class="t" x="616" y="248">cancelled</text><text x="616" y="269">stopped by Git</text>
+<rect class="b" x="20" y="14" width="140" height="64"/><text class="t" x="36" y="40">invalid</text><text x="36" y="61">never started</text>
+<g class="h"><path d="M160 150H297" marker-end="url(#s)"/><text x="229" y="140" text-anchor="middle">GPUs and RAM free</text><path d="M375 118V46H597" marker-end="url(#s)"/><text x="388" y="36" text-anchor="start">exit code 0</text><path d="M450 150H597" marker-end="url(#s)"/><text x="524" y="122" text-anchor="middle">failures > retries,</text><text x="524" y="139" text-anchor="middle">timeout, over ram_gb</text><path d="M410 182V254H597" marker-end="url(#s)"/><text x="422" y="244" text-anchor="start">run_id gone from main</text><path d="M340 182V254H90V185" marker-end="url(#s)"/><text x="215" y="226" text-anchor="middle">non-zero exit, retries left;</text><text x="215" y="243" text-anchor="middle">or agent shut down or died</text><path d="M90 118V81" marker-end="url(#s)"/><text x="100" y="104" text-anchor="start">parse error</text></g></svg></div><figcaption>A queued job whose id leaves main is cancelled too. Pushing a cancelled version again queues it again. Agent deaths are counted in <code>crashes</code>, not <code>failures</code>; the third one fails the job.</figcaption></figure>
+
+
+<h2>Scheduling</h2>
+<p>The queue is sorted by priority, then age. The first job that does not fit in free GPUs and free RAM stops the pass, so small jobs cannot starve a large one. The cost is idle GPUs: while a 3-GPU job waits for one card, the other two do nothing.</p>
+<pre>queued.sort(key=lambda r: (-priority, first_seen, run_id))
+for job in queued:
+    if job.gpus &gt; total_gpus or ram(job) &gt; cap - reserve: continue   # can never fit
+    if job.gpus &gt; len(free) or ram(job) &gt; free_ram: break             # head of line waits
+    start(job, free[:job.gpus])</pre>
+
+<h2>RAM budget</h2>
+<figure><div class="scroll" tabindex="0" role="group" aria-label="128 GB RAM cap split into three 32 GB job shares, 24 GB spare and 8 GB for the agent"><svg viewBox="0 0 760 120" role="img" aria-label="128 GB RAM cap split into three 32 GB job shares, 24 GB spare and 8 GB for the agent"><defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:context-stroke;stroke:none"/></marker></defs>
+<rect class="b" x="20" y="20" width="180.0" height="76"/><text x="110.0" y="54" text-anchor="middle" font-weight="600">GPU 0 job</text><text x="110.0" y="74" text-anchor="middle">32 GB</text><rect class="b" x="200.0" y="20" width="180.0" height="76"/><text x="290.0" y="54" text-anchor="middle" font-weight="600">GPU 1 job</text><text x="290.0" y="74" text-anchor="middle">32 GB</text><rect class="b" x="380.0" y="20" width="180.0" height="76"/><text x="470.0" y="54" text-anchor="middle" font-weight="600">GPU 2 job</text><text x="470.0" y="74" text-anchor="middle">32 GB</text><rect class="z" x="560.0" y="20" width="135.0" height="76"/><text x="627.5" y="54" text-anchor="middle" font-weight="600">Spare</text><text x="627.5" y="74" text-anchor="middle">24 GB</text><rect class="z" x="695.0" y="20" width="45.0" height="76"/><text x="717.5" y="54" text-anchor="middle" font-weight="600">Agent</text><text x="717.5" y="74" text-anchor="middle">8 GB</text></svg></div><figcaption>Default shares with three GPUs. A job can reserve a different amount with <code>ram_gb</code>. Usage is <code>Pss_Anon + Pss_Shmem</code> summed over the run’s processes, so memory shared by DataLoader workers counts once and file cache not at all. Memory pinned by CUDA is not in that sum.</figcaption></figure>
+
+
+<h2>Three GPUs over PCIe 4.0 x16</h2>
+<p>Without NVLink, gradients cross PCIe at no more than 31.5 GB/s each way. A ring all-reduce on three GPUs moves 4/3 of the gradient size per card. For a 7B model in bf16 (14 GB) that is about 19 GB, or roughly 0.75 s per sync at an assumed 25 GB/s. These are estimates, not measurements.</p>
+<p>The example trainer therefore syncs once every <code>ACCUM</code> batches using <code>no_sync()</code>. It also loads checkpoints with <code>mmap=True</code>, so three ranks share one copy in the page cache.</p>
+
+<h2>Stopping</h2>
+<figure><div class="scroll" tabindex="0" role="group" aria-label="Shutdown timeline: SIGTERM at 0, SIGKILL at 120 seconds, Podman limit 150, systemd limit 180"><svg viewBox="0 0 760 246" role="img" aria-label="Shutdown timeline: SIGTERM at 0, SIGKILL at 120 seconds, Podman limit 150, systemd limit 180"><defs><marker id="t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:context-stroke;stroke:none"/></marker></defs>
+<rect class="b" x="40.0" y="60" width="432.0" height="34"/><text x="52.0" y="82"><tspan font-weight="600">Job:</tspan> saves a checkpoint and exits</text><rect class="b" x="40.0" y="110" width="540.0" height="34"/><text x="52.0" y="132"><tspan font-weight="600">Podman:</tspan> --stop-timeout=150</text><rect class="b" x="40.0" y="160" width="648.0" height="34"/><text x="52.0" y="182"><tspan font-weight="600">systemd:</tspan> TimeoutStopSec=180</text><path d="M472.0 34V214" stroke="var(--red)" stroke-width="3" fill="none"/><text class="" x="40.0" y="24">0 s: SIGTERM</text><text class="r" x="472.0" y="24">120 s: SIGKILL</text><text x="40.0" y="232" text-anchor="start">0 s</text><text x="472.0" y="232" text-anchor="start">120 s</text><text x="580.0" y="232" text-anchor="start">150 s</text><text x="688.0" y="232" text-anchor="end">180 s</text></svg></div><figcaption>SIGTERM goes to the job’s process group. SIGKILL goes to every process whose <code>/proc/&lt;pid&gt;/environ</code> holds the run’s <code>AUTODEPLOY_RUN_ID</code>, which also catches torchrun workers that started their own session. A job cancelled from Git gets the same 120 s. One that goes over its RAM limit gets 30 s.</figcaption></figure>
+
+
+<h2>What is written to Hugging Face</h2>
+<pre>state.json               runs, heartbeat, GPU count, free disk
+&lt;run_id&gt;/log.txt         last 1 MB while running, full log at the end
+&lt;run_id&gt;/out/**          $OUTPUT_DIR, minus upload_ignore patterns</pre>
+<p>Status and logs share one commit; each run’s outputs get their own. <code>uploaded.json</code> records the size and <code>mtime_ns</code> of every file sent, so unchanged checkpoints are not hashed again. The agent refuses to upload if the repo is public.</p>
+
+<h2>Timers</h2>
+<table><thead><tr><th>Interval</th><th>What it controls</th></tr></thead><tbody><tr><th>2 s</th><td>Main loop tick</td></tr><tr><th>10 s</th><td>RAM check of each running job</td></tr><tr><th>120 s</th><td>Git poll</td></tr><tr><th>300 s</th><td>Status and log commit while jobs run; retry of failed uploads</td></tr><tr><th>30 min</th><td>Output upload for a running job; heartbeat commit when idle</td></tr><tr><th>45 min</th><td>Age at which <code>bin/ad status</code> warns that the server may be down</td></tr><tr><th>7 days</th><td>Finished runs are deleted from <code>/data</code>, only after their upload succeeded</td></tr></tbody></table>
+
+
+<h2>Container</h2>
+<table><thead><tr><th>Setting</th><th>Effect</th></tr></thead><tbody><tr><th><code>nvidia.com/gpu=all</code></th><td>GPUs are passed in through CDI, with no root daemon</td></tr><tr><th><code>DropCapability=all</code>, <code>NoNewPrivileges</code></th><td>Root inside the container is your unprivileged user outside; jobs cannot use apt</td></tr><tr><th><code>RunInit=true</code></th><td>An init process reaps orphaned workers</td></tr><tr><th><code>--memory=128g</code>, <code>--memory-swap=128g</code></th><td>Hard RAM limit with swap off, rendered from <code>AUTODEPLOY_RAM_GB</code></td></tr><tr><th><code>OOMPolicy=continue</code></th><td>An out-of-memory kill does not stop the service</td></tr><tr><th><code>--shm-size=32g</code></th><td>Room for DataLoader workers and NCCL; counts towards the RAM limit</td></tr><tr><th><code>Secret=</code></th><td><code>HF_TOKEN</code> and <code>WANDB_API_KEY</code> as environment variables, deploy key as a file with mode 0400. Jobs run as the same user and can read all three</td></tr><tr><th><code>Restart=always</code>, <code>RestartSec=10</code></th><td>systemd restarts the agent after any exit, with no start limit</td></tr></tbody></table>
+
+
+<h2>Failure handling</h2>
+<table><thead><tr><th>Failure</th><th>Response</th></tr></thead><tbody><tr><th>Job exits non-zero</th><td>Requeued while <code>failures ≤ retries</code>. <code>out/</code> is kept and W&amp;B resumes the same run (<code>WANDB_RESUME=allow</code>)</td></tr><tr><th>Job goes over <code>ram_gb</code></th><td>Stopped and marked failed without a retry; <code>state.json</code> records the peak</td></tr><tr><th>Container reaches 128 GB</th><td>The kernel kills a job process first: jobs run with <code>oom_score_adj</code> 500, the agent with the default</td></tr><tr><th>Agent or host dies</th><td>On start, every <code>running</code> entry returns to <code>queued</code></td></tr><tr><th>Hugging Face is down</th><td><code>upload</code> stays <code>pending</code> and is retried at each sync</td></tr><tr><th><code>/data</code> is lost</th><td><code>state.json</code> is restored from Hugging Face before the first poll; the agent waits if it cannot reach it. Checkpoints on disk are not restored</td></tr><tr><th>A pushed <code>server/agent.py</code> is broken</th><td>Adopted only when no job is running and <code>--self-check</code> passes. After 3 boots without 2 minutes of uptime, <code>entrypoint.sh</code> moves it to <code>rejected.py</code> and runs the built-in agent</td></tr></tbody></table>
+
+</main>
+<script>{
+const pick=s=>{for(const e of document.querySelectorAll('.h[data-s]'))e.classList.toggle('on',e.dataset.s===s);
+for(const b of document.querySelectorAll('#steps button'))b.setAttribute('aria-pressed',b.dataset.s===s)};
+document.getElementById('steps').addEventListener('click',e=>{const b=e.target.closest('button');if(b)pick(b.dataset.s)});
+pick('2');
+}</script></body></html>
