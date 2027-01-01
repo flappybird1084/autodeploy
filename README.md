@@ -24,7 +24,7 @@ Every `.toml`, `.py` or `.sh` file directly in `jobs/` is a job. Names starting 
 | `run` | required in `.toml` | shell command |
 | `folder` | none | folder to run in, relative to the job file |
 | `gpus` | 1 | GPUs to reserve; two 1-GPU jobs run side by side |
-| `ram_gb` | 32 per GPU | RAM to reserve for the whole job; going over it stops the job |
+| `ram_gb` | [by limit](#ram), 16 to 32 per GPU with 3 GPUs | RAM to reserve for the whole job; going over it stops the job |
 | `priority` | 0 | higher goes first |
 | `retries` | 0 | restarts after a non-zero exit |
 | `timeout_hours` | 0 (none) | stop after this long |
@@ -80,10 +80,10 @@ cd autodeploy
 # 2. GPU access for containers, and linger (keeps the service running after logout)
 sudo ./setup-container-linger.sh
 
-# 3. Settings: pick a RAM limit that fits the machine, and optionally a W&B team
+# 3. Settings: RAM limit in GB, 64 to 128 (default 128, see RAM below), and optionally a W&B team
 mkdir -p ~/.config/autodeploy
 cp server/env.example ~/.config/autodeploy/env
-sed -i 's/^AUTODEPLOY_RAM_GB=.*/AUTODEPLOY_RAM_GB=16/' ~/.config/autodeploy/env
+sed -i 's/^AUTODEPLOY_RAM_GB=.*/AUTODEPLOY_RAM_GB=64/' ~/.config/autodeploy/env
 echo 'WANDB_ENTITY=your-team' >> ~/.config/autodeploy/env
 
 # 4. Install, then look for "agent up" in the log
@@ -115,10 +115,20 @@ crashing is dropped in favour of the built-in one. Other files in `server/` need
 
 ### RAM
 
-Everything autodeploy runs shares one hard limit, `AUTODEPLOY_RAM_GB` (default 128), with no swap. To change
-it, edit `~/.config/autodeploy/env` and re-run `install.sh`. 8 GB is kept for the agent and uploads; jobs
-reserve from the rest and wait in the queue when it is used up. With 3 GPUs the default is 32 GB per GPU.
-At a limit of 64 it is 16 GB per GPU.
+Everything autodeploy runs shares one hard limit, `AUTODEPLOY_RAM_GB`, with no swap. It is meant to be 64 to 128
+(default 128). Set it below the RAM the machine has, so the system keeps some for itself. To change it, edit
+`~/.config/autodeploy/env` and re-run `install.sh`.
+
+8 GB of the limit is kept for the agent and uploads. Jobs reserve from the rest and wait in the queue when it is
+used up. A job that does not set `ram_gb` gets this much per GPU it uses:
+
+| Limit | For jobs | Default per GPU, 1-GPU server | Default per GPU, 3-GPU server |
+|---|---|---|---|
+| 64 GB | 56 GB | 32 GB | 16 GB |
+| 96 GB | 88 GB | 48 GB | 24 GB |
+| 128 GB | 120 GB | 64 GB | 32 GB |
+
+Lower limits work for testing on a smaller machine, but below 64 only an eighth of the limit is kept for the agent.
 
 `bin/ad status` shows peak and reserved RAM for each run, so you can set `ram_gb` from a real number. The peak
 does not include memory pinned by CUDA, which the hard limit may not count either: keep an eye on it if you
