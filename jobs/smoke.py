@@ -31,3 +31,4 @@ for i in range(torch.cuda.device_count()):
 
 torch.save({"ok": True}, out / "smoke.pt")
 run.finish()
+# rerun 1
