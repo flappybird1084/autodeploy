@@ -16,7 +16,8 @@ EnvironmentFile=%h/.config/autodeploy/env
 # Hard RAM limit with no swap, set by install.sh from AUTODEPLOY_RAM_GB. /dev/shm counts towards it.
 PodmanArgs=--memory=@RAM@g --memory-swap=@RAM@g
 # Shared memory for DataLoader workers and NCCL. Jobs get 120s to checkpoint on stop.
-PodmanArgs=--shm-size=32g --stop-timeout=150 --pids-limit=-1
+# Not -1 (unlimited): runc 1.5 reads what Podman 4.9 passes for it as zero processes.
+PodmanArgs=--shm-size=32g --stop-timeout=150 --pids-limit=100000
 
 [Service]
 Restart=always

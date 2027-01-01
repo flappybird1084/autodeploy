@@ -40,9 +40,20 @@ if ! command -v nvidia-ctk >/dev/null; then
 fi
 
 echo "Listing GPUs for Podman"
-mkdir -p /etc/cdi
+# Podman 4.9 cannot read the newer "additionalGids" field, so leave it out. The env file applies
+# the same setting when NVIDIA's own service regenerates /var/run/cdi at boot or after an upgrade.
+export NVIDIA_CTK_CDI_GENERATE_FEATURE_FLAGS=no-additional-gids-for-device-nodes
+refresh=/etc/nvidia-container-toolkit/nvidia-cdi-refresh.env
+mkdir -p /etc/cdi "$(dirname "$refresh")"
+touch "$refresh"
+sed -i '/^NVIDIA_CTK_CDI_GENERATE_FEATURE_FLAGS=/d' "$refresh"
+echo "NVIDIA_CTK_CDI_GENERATE_FEATURE_FLAGS=$NVIDIA_CTK_CDI_GENERATE_FEATURE_FLAGS" >> "$refresh"
 nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 chmod 644 /etc/cdi/nvidia.yaml
+systemctl restart nvidia-cdi-refresh.service
+if grep -qs additionalGids /etc/cdi/nvidia.yaml /var/run/cdi/nvidia.yaml; then
+  echo "The GPU list still has additionalGids, which Podman 4.9 cannot read"; exit 1
+fi
 devices=$(nvidia-ctk cdi list)
 grep -q 'nvidia.com/gpu=all' <<<"$devices" || { echo "nvidia.com/gpu=all is missing:"; echo "$devices"; exit 1; }
 
