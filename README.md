@@ -134,6 +134,21 @@ Lower limits work for testing on a smaller machine, but below 64 only an eighth 
 does not include memory pinned by CUDA, which the hard limit may not count either: keep an eye on it if you
 offload weights to the CPU.
 
+### Disk space
+
+`AUTODEPLOY_DISK_GB` limits the data folder: runs, outputs and caches. It is off by default. To set it, add
+`AUTODEPLOY_DISK_GB=300` to `~/.config/autodeploy/env` and run `systemctl --user restart autodeploy`.
+
+Above 90% of the limit, the agent:
+
+1. deletes finished runs that are already uploaded, oldest first, without waiting for the usual 7 days
+2. if that is not enough and nothing is running, clears the package and model caches, which jobs download again
+3. holds new jobs in the queue until there is room
+
+This is not a hard limit: a running job is never stopped for it, so one that writes a lot can go over. The
+container image and files that jobs write outside the data folder, such as in `/tmp`, are not counted. To enforce a
+limit, also put the data folder on a disk or disk image of that size.
+
 ### Adding a GPU
 
 Run `sudo ./setup-container-linger.sh`, then `install.sh` again.
@@ -172,7 +187,8 @@ single layers across GPUs. Three is also an awkward number for that, since atten
 - No frozen GPU state: that needs root on the server. Stopping relies on jobs saving checkpoints.
 - Jobs cannot `apt install`. Add system packages to `server/Containerfile`.
 - Git LFS files and submodules are not fetched. Load big files from Hugging Face.
-- Finished runs are deleted from the server 7 days after their upload succeeds.
+- Finished runs are deleted from the server 7 days after their upload succeeds, or sooner with a
+  [disk limit](#disk-space).
 
 ## Tests
 

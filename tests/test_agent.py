@@ -223,6 +223,61 @@ class AgentTest(unittest.TestCase):
         self.assertIn("limit is 0.2", run["error"])
         self.assertEqual(run["attempt"], 1)
 
+    # Disk tests use a 10 MB limit, so space is freed above 9 MB.
+    DISK = {"AUTODEPLOY_DISK_GB": "0.01", "AUTODEPLOY_DISK_CHECK_SECONDS": "0.2"}
+
+    def wait_gone(self, path):
+        end = time.time() + 10
+        while path.exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertFalse(path.exists(), path)
+
+    def test_disk_limit_deletes_oldest_uploaded_run(self):
+        self.push({"jobs/a.sh": "head -c 6000000 /dev/urandom > $OUTPUT_DIR/x"})
+        self.start_agent(**self.DISK)
+        a, _ = self.wait("a", "done", upload="done")
+        self.push({"jobs/b.sh": "head -c 6000000 /dev/urandom > $OUTPUT_DIR/x; true"})
+        b, _ = self.wait("b", "done", upload="done")
+        self.wait_gone(self.data / "runs" / a)
+        time.sleep(1)
+        self.assertTrue((self.data / "runs" / b / "out/x").exists())
+        self.assertTrue((self.hub / a / "out/x").exists())
+
+    def test_disk_limit_keeps_runs_that_are_not_uploaded(self):
+        self.push({"jobs/a.sh": "true"})
+        self.start_agent(**self.DISK)
+        self.wait("a", "done", upload="done")
+        (self.dir / "hub_down").touch()
+        self.push({"jobs/b.sh": "head -c 12000000 /dev/urandom > $OUTPUT_DIR/x"})
+        b, _ = self.wait("b", "done", upload="pending")
+        time.sleep(1.5)
+        self.assertTrue((self.data / "runs" / b / "out/x").exists())
+        (self.dir / "hub_down").unlink()
+        self.wait_gone(self.data / "runs" / b)
+        self.assertTrue((self.hub / b / "out/x").exists())
+
+    def test_disk_limit_holds_new_jobs_but_not_running_ones(self):
+        self.push({"jobs/a.sh": "head -c 12000000 /dev/urandom > $OUTPUT_DIR/x; sleep 4"})
+        self.start_agent(**self.DISK)
+        self.wait("a", "running")
+        time.sleep(1.5)
+        self.push({"jobs/b.sh": "true"})
+        self.wait("b", "queued")
+        time.sleep(1)
+        self.assertEqual(self.run_of("a")[1]["status"], "running")
+        self.assertEqual(self.run_of("b")[1]["status"], "queued")  # a GPU is free, disk space is not
+        self.assertIn("waiting for disk space", (self.hub / "state.json").read_text())
+        self.wait("a", "done")
+        self.assertNotIn("note", self.wait("b", "done")[1])
+
+    def test_disk_limit_clears_caches_when_idle(self):
+        (self.data / "uv").mkdir(parents=True)
+        (self.data / "uv/big").write_bytes(os.urandom(12_000_000))
+        self.push({"jobs/a.sh": "true"})
+        self.start_agent(**self.DISK)
+        self.wait("a", "done")
+        self.assertFalse((self.data / "uv/big").exists())
+
     def test_self_update_adopts_good_and_rejects_bad(self):
         self.start_agent(AUTODEPLOY_SELF_UPDATE="1")
         self.push({"server/agent.py": "syntax error("})

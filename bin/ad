@@ -105,7 +105,8 @@ def status():
     _, _, state = results()
     age = (time.time() - state["heartbeat"]) / 60
     stale = "  (no word for over 45 min: server may be down)" if age > 45 else ""
-    print(f"last report {age:.0f} min ago{stale}, {state['gpus']} GPU(s), {state['disk_free_gb']} GB free\n")
+    used = f", using {state['disk_used_gb']:g} of {state['disk_gb']:g} GB" if state.get("disk_gb") else ""
+    print(f"last report {age:.0f} min ago{stale}, {state['gpus']} GPU(s), {state['disk_free_gb']} GB free{used}\n")
     for run_id, r in sorted(state["runs"].items(), key=lambda kv: kv[1]["first_seen"]):
         begin, extra = r.get("started"), r.get("error") or r.get("note") or ""
         hours = f"{((r.get('ended') or time.time()) - begin) / 3600:.1f}h" if begin and r["status"] != "queued" else ""

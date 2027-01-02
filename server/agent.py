@@ -37,6 +37,11 @@ RAM_RESERVE_GB = min(8, RAM_CAP_GB / 8)  # for the agent and uploads
 RAM_CHECK_SECONDS = float(os.environ.get("AUTODEPLOY_RAM_CHECK_SECONDS", "10"))
 RAM_GRACE_SECONDS = 30  # shorter than usual: a job over its limit may still be growing
 
+DISK_CAP_GB = float(os.environ.get("AUTODEPLOY_DISK_GB") or 0)  # for everything in DATA; 0 = no limit
+DISK_HIGH_GB = DISK_CAP_GB * 0.9  # above this, free space and hold new jobs
+DISK_CHECK_SECONDS = float(os.environ.get("AUTODEPLOY_DISK_CHECK_SECONDS", "60"))
+DISK_NOTE = f"waiting for disk space, limit is {DISK_CAP_GB:g} GB"
+
 HEARTBEAT_SECONDS = 1800
 MAX_CRASHES = 3
 LOG_TAIL_BYTES = 1_000_000
@@ -315,6 +320,13 @@ def ram_used_gb(run_id):
     return kb / 2**20  # GiB, like Podman and the kernel
 
 
+def disk_used_gb(path):
+    """du counts hard links once, which uv's cache is full of. It exits non-zero when files
+    vanish while it runs, but still prints the total."""
+    r = subprocess.run(["du", "-s", "--block-size=1", str(path)], capture_output=True, text=True, timeout=1800)
+    return int(r.stdout.split()[0]) / 1e9
+
+
 def kill_leftovers(run_id):
     for pid in pids_of(run_id):
         try:
@@ -333,6 +345,10 @@ class Agent:
         self.active = {}
         self.uploading = {}  # run_id -> Future
         self.sync_future = None
+        self.disk_pool = concurrent.futures.ThreadPoolExecutor(1)  # du can take a while
+        self.disk_future = None
+        self.disk_used = None  # GB, None until first measured
+        self.last_disk_check = float("-inf")
         self.total_gpus = count_gpus()
         self.last_poll = self.last_sync = self.last_push = float("-inf")
         self.pushed = None
@@ -414,6 +430,17 @@ class Agent:
         used = {g for a in self.active.values() for g in a.gpus}
         free_ram = RAM_CAP_GB - RAM_RESERVE_GB - sum(a.ram_gb for a in self.active.values())
         queued = [r for r, run in self.runs.items() if run["status"] == "queued" and r in self.jobs]
+        if DISK_CAP_GB:
+            if self.disk_used is None:
+                return
+            full = self.disk_used > DISK_HIGH_GB
+            for run_id in queued:
+                if full:
+                    self.runs[run_id]["note"] = DISK_NOTE
+                elif self.runs[run_id].get("note") == DISK_NOTE:
+                    del self.runs[run_id]["note"]
+            if full:
+                return
         queued.sort(key=lambda r: (-self.jobs[r][2].priority, self.runs[r]["first_seen"], r))
         for run_id in queued:
             job = self.jobs[run_id][2]
@@ -567,6 +594,7 @@ class Agent:
         files = {"state.json": json.dumps({
             "runs": self.runs, "heartbeat": time.time(), "gpus": self.total_gpus, "ram_gb": RAM_CAP_GB,
             "disk_free_gb": round(shutil.disk_usage(DATA).free / 1e9),
+            "disk_gb": DISK_CAP_GB, "disk_used_gb": round(self.disk_used or 0, 1),
         }, indent=1).encode()}
         for run_id in self.active:
             with open(self.run_dir(run_id) / "log.txt", "rb") as f:
@@ -575,13 +603,52 @@ class Agent:
         self.sync_future = self.uploader.pool.submit(self.uploader.commit, files, "status")
 
     def statuses(self):
-        return {r: (run["status"], run["attempt"], run.get("upload")) for r, run in self.runs.items()}
+        return {r: (run["status"], run["attempt"], run.get("upload"), run.get("note")) for r, run in self.runs.items()}
 
     def clean(self):
         for run_id, run in self.runs.items():
             old = time.time() - run.get("ended", time.time()) > KEEP_DAYS * 86400
             if run["status"] in FINISHED and run.get("upload") == "done" and old:
                 shutil.rmtree(self.run_dir(run_id), ignore_errors=True)
+
+    def check_disk(self):
+        if not DISK_CAP_GB:
+            return
+        now = time.monotonic()
+        if self.disk_future is None:
+            if now - self.last_disk_check >= DISK_CHECK_SECONDS:
+                self.last_disk_check = now
+                self.disk_future = self.disk_pool.submit(disk_used_gb, DATA)
+            return
+        if not self.disk_future.done():
+            return
+        future, self.disk_future = self.disk_future, None
+        try:
+            self.disk_used = future.result()
+            if self.disk_used > DISK_HIGH_GB:
+                self.free_disk()
+        except Exception as e:  # must not block the queue or take the agent down
+            log(f"disk check failed: {e}")
+            self.disk_used = self.disk_used or 0
+
+    def free_disk(self):
+        """Delete what is uploaded or can be downloaded again, and nothing a job is using."""
+        uploaded = [r for r, run in self.runs.items() if run["status"] in FINISHED and run.get("upload") == "done"
+                    and r not in self.uploading and self.run_dir(r).exists()]
+        for run_id in sorted(uploaded, key=lambda r: self.runs[r].get("ended", 0)):
+            if self.disk_used <= DISK_HIGH_GB:
+                return
+            size = disk_used_gb(self.run_dir(run_id))
+            shutil.rmtree(self.run_dir(run_id), ignore_errors=True)
+            self.disk_used -= size
+            log(f"{run_id}: deleted to free {size:.1f} GB, it is already uploaded")
+        # Without this, caches alone could hold the queue forever.
+        caches = [p for p in (DATA / "uv", DATA / "hf") if p.exists()]
+        if self.disk_used > DISK_HIGH_GB and not self.active and caches:
+            log("clearing the package and model caches to free disk space")
+            for p in caches:
+                shutil.rmtree(p, ignore_errors=True)
+            self.last_disk_check = float("-inf")  # measure again now
 
     # self-update
 
@@ -624,6 +691,7 @@ class Agent:
                 self.poll()
                 self.clean()
             self.supervise()
+            self.check_disk()
             if polled and self.update():
                 break
             self.schedule()
