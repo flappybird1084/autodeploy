@@ -113,6 +113,57 @@ asks for the two tokens, and starts the service. The repo must be public: the se
 After setup, pushed changes to `server/agent.py` are picked up when no job is running. A version that keeps
 crashing is dropped in favour of the built-in one. Other files in `server/` need `install.sh` again.
 
+### Without installing: one run command
+
+Instead of steps 3 and 4, [server/start.sh](server/start.sh) runs the same agent in a stock NVIDIA image. There is
+no image to build and no service to set up. The server needs the GPU list from step 2.
+
+Put the script in a data folder, and the settings in a file only you can read:
+
+```bash
+mkdir -p ~/autodeploy-data
+curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/server/start.sh -o ~/autodeploy-data/start.sh
+chmod +x ~/autodeploy-data/start.sh
+(umask 077; cat > ~/autodeploy.env <<'END'
+AUTODEPLOY_REPO=https://github.com/OWNER/REPO
+HF_TOKEN=...
+WANDB_API_KEY=...
+END
+)
+```
+
+Edit `~/autodeploy.env` to fill in the tokens, then run:
+
+```bash
+podman run -d --name autodeploy \
+  --device nvidia.com/gpu=all \
+  --memory 64g --memory-swap 64g --shm-size 32g --pids-limit 100000 \
+  --stop-timeout 150 \
+  --env-file ~/autodeploy.env \
+  -v ~/autodeploy-data:/data \
+  --entrypoint /data/start.sh \
+  nvcr.io/nvidia/cuda:12.8.1-base-ubuntu24.04
+```
+
+With Docker, replace `podman` with `docker`. If Docker does not know the device, use `--gpus all`, which needs
+NVIDIA's Docker runtime.
+
+| | |
+|---|---|
+| Follow the log | `podman logs -f autodeploy` |
+| Stop, with checkpoints | `podman stop autodeploy` |
+| Start | `podman start autodeploy` |
+| Change limits or tokens | `podman stop autodeploy && podman rm autodeploy`, then the run command again |
+
+- The queue, logs, outputs and caches are in `~/autodeploy-data`, so they survive stopping and deleting the
+  container. A stopped job runs again from its last checkpoint; a job that saves none starts over.
+- Keep `--stop-timeout 150`. Without it, jobs get only 10 seconds to save a checkpoint.
+- `--memory` is the RAM limit described below. `AUTODEPLOY_RAM_GB` is read from it, so leave that out.
+- A new container installs its packages first, which takes about a minute. Starting a stopped one does not.
+- It does not start again after a reboot: run `podman start autodeploy`.
+- With Docker, files in the data folder belong to root.
+- Do not run this and the installed service for the same repo (see [below](#moving-to-another-server)).
+
 ### RAM
 
 Everything autodeploy runs shares one hard limit, `AUTODEPLOY_RAM_GB`, with no swap. It is meant to be 64 to 128
